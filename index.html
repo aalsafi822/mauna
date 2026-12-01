@@ -149,16 +149,118 @@ const PLACES=['السوبرماركت','الميني ماركت','سوق الخ�
 
 /* ============ التخزين (LocalStorage + تهيئة للربط اللحظي) ============ */
 const KEY='mouna_v1';
-const Remote={ // اربط هنا Firebase/Supabase لاحقاً: push يرسل الحالة، pull يجلبها، subscribe يحدّث لحظياً
-  enabled:false,
-  async push(state){/* مثال: await supabase.from('mouna').upsert({id:'home',data:state}) */},
-  async pull(){/* return (await supabase.from('mouna').select('data').eq('id','home').single()).data */ return null},
-  subscribe(cb){/* supabase.channel('mouna').on('postgres_changes',{event:'*',schema:'public',table:'mouna'},p=>cb(p.new.data)).subscribe() */}
-};
 const Store={
   load(){try{return JSON.parse(localStorage.getItem(KEY))}catch(e){return null}},
-  save(){try{localStorage.setItem(KEY,JSON.stringify(S))}catch(e){toast('تعذّر الحفظ: المساحة ممتلئة')} if(Remote.enabled)Remote.push(S)}
+  persist(){try{localStorage.setItem(KEY,JSON.stringify(S))}catch(e){toast('تعذّر الحفظ: المساحة ممتلئة')}},
+  save(){this.persist();Sync.sched()}
 };
+/* ============ المزامنة اللحظية (Firebase Realtime Database عبر REST بدون مكتبات) ============
+   - تعديلات كل عنصر (صنف/طلب/عملية شراء) تُرسل منفردة، فلا يُكتب فوق عمل الطرف الآخر.
+   - الرابط وكود البيت يُدخلان من شاشة الإعدادات (لا حاجة لتعديل الكود). */
+const arr=v=>Array.isArray(v)?v:v&&typeof v==='object'?Object.values(v):[];
+const st=o=>JSON.stringify(o,(k,v)=>v&&typeof v==='object'&&!Array.isArray(v)?Object.keys(v).sort().reduce((a,x)=>(a[x]=v[x],a),{}):v);
+const clone=o=>JSON.parse(JSON.stringify(o));
+const Sync={
+  cfg:(()=>{try{return JSON.parse(localStorage.getItem('mouna_sync'))}catch(e){return null}})(),
+  draft:{url:'',code:''},state:'off',last:null,q:Promise.resolve(true),es:null,timer:null,tp:null,
+  base(){return this.cfg.url+'/mouna/'+this.cfg.code},
+  icon(){return !this.cfg?'☁️':{ok:'🟢',busy:'🔄',err:'🟠',off:'🟢'}[this.state]},
+  setState(s){this.state=s;const b=document.querySelector('#syb');if(b)b.innerHTML=this.icon()},
+  setLast(l){this.last=l;try{localStorage.setItem('mouna_last',JSON.stringify(l))}catch(e){}},
+  dirty(){return st(toRemote())!==st(this.last||{})},
+  sched(){if(!this.cfg)return;clearTimeout(this.tp);this.tp=setTimeout(()=>this.push(),300)},
+  push(){if(!this.cfg)return Promise.resolve(true);return this.q=this.q.then(()=>this._push())},
+  async _push(){
+    if(!this.cfg)return true;
+    const cur=toRemote(),last=this.last||{},u={};
+    for(const c of ['items','orders','purchases']){
+      const a=cur[c],b=last[c]||{};
+      for(const id in a)if(st(a[id])!==st(b[id]))u[c+'/'+id]=a[id];
+      for(const id in b)if(!(id in a))u[c+'/'+id]=null;
+    }
+    if(st(cur.shopping)!==st(last.shopping))u.shopping=cur.shopping;
+    if(st(cur.meta)!==st(last.meta))u.meta=cur.meta;
+    if(!Object.keys(u).length)return true;
+    try{
+      this.setState('busy');
+      const r=await fetch(this.base()+'.json',{method:'PATCH',body:JSON.stringify(u)});
+      if(!r.ok)throw 0;
+      this.setLast(clone(cur));this.setState('ok');return true;
+    }catch(e){this.setState('err');return false}
+  },
+  async get(){const r=await fetch(this.base()+'.json',{cache:'no-store'});if(!r.ok)throw 0;return r.json()},
+  async pull(){
+    if(!this.cfg)return;
+    if(!(await this.push()))return;
+    try{
+      this.setState('busy');const r=await this.get();this.setState('ok');
+      if(this.dirty())return this.pull();
+      if(r&&applyRemote(r)){const a=document.activeElement;if(!(a&&$('#app').contains(a)&&/INPUT|SELECT|TEXTAREA/.test(a.tagName)))render()}
+    }catch(e){this.setState('err')}
+  },
+  async connect(url,code){
+    url=(url||'').trim().replace(/\/+$/,'').replace(/\.json$/,'');code=(code||'').trim().toLowerCase();
+    if(!/^(https:\/\/|http:\/\/(localhost|127\.0\.0\.1))[^\s\/]+$/.test(url))return 'رابط قاعدة البيانات غير صحيح (يبدأ بـ https://)';
+    if(!/^[a-z0-9_-]{8,}$/.test(code))return 'الكود لا يقل عن 8 أحرف أو أرقام إنجليزية';
+    this.cfg={url,code};let r;
+    try{r=await this.get()}catch(e){this.cfg=null;return 'تعذّر الاتصال. تحقق من الرابط والإنترنت وقواعد الأمان (Rules).'}
+    if(r&&r.items&&Object.keys(r.items).length){
+      if(!confirm('يوجد بيانات «مؤونة» محفوظة بهذا الكود. سيتم استبدال بيانات هذا الجهاز بها. متابعة؟')){this.cfg=null;return 'cancel'}
+      applyRemote(r);this.setLast(clone(toRemote()));
+    }else{this.last={};await this.push()}
+    localStorage.setItem('mouna_sync',JSON.stringify(this.cfg));Store.persist();this.setState('ok');this.listen();return '';
+  },
+  disconnect(){if(this.es)this.es.close();this.es=null;this.cfg=null;this.last=null;this.setState('off');localStorage.removeItem('mouna_sync');localStorage.removeItem('mouna_last')},
+  listen(){
+    if(this.es)this.es.close();if(!this.cfg)return;
+    const es=this.es=new EventSource(this.base()+'.json');
+    const h=()=>{clearTimeout(this.timer);this.timer=setTimeout(()=>this.pull(),250)};
+    es.addEventListener('put',h);es.addEventListener('patch',h);
+    es.onopen=()=>this.setState('ok');es.onerror=()=>this.setState('err');
+  },
+  async init(){
+    if(!this.cfg)return;
+    try{this.last=JSON.parse(localStorage.getItem('mouna_last'))}catch(e){this.last=null}
+    if(!this.last){try{const r=await this.get();if(r&&applyRemote(r))render();else if(!r)this.last={};this.setLast(clone(toRemote()))}catch(e){this.setState('err')}}
+    else await this.pull();
+    this.listen();
+    document.addEventListener('visibilitychange',()=>{if(!document.hidden)this.pull()});
+    addEventListener('online',()=>this.pull());
+  }
+};
+function toRemote(){
+  let mx=Math.max(-1,...S.items.map(i=>i.ord??-1));
+  S.items.forEach(i=>{if(i.ord==null)i.ord=++mx});
+  S.orders.forEach(o=>{if(o.ts==null)o.ts=Date.now()});
+  S.purchases.forEach(p=>{if(p.ts==null)p.ts=Date.parse(p.date)||0});
+  const by=a=>a.reduce((m,x)=>(m[x.id]=x,m),{});
+  return{items:by(S.items),orders:by(S.orders),purchases:by(S.purchases),shopping:S.shopping||null,
+    meta:{users:S.users,sections:S.sections,units:S.units,places:S.places,settings:{cur:S.settings.cur,defMin:S.settings.defMin}}};
+}
+function mergeInto(a,obj,cmp){
+  const m=new Map(a.map(x=>[x.id,x])),out=[];
+  for(const v of arr(obj)){if(!v||!v.id)continue;const x=m.get(v.id);if(x){for(const k in x)delete x[k];Object.assign(x,v);out.push(x)}else out.push(v)}
+  out.sort(cmp);a.length=0;a.push(...out);
+}
+function applyRemote(r){
+  const before=st(toRemote());
+  mergeInto(S.items,r.items,(a,b)=>(a.ord??0)-(b.ord??0));
+  mergeInto(S.orders,r.orders,(a,b)=>(a.ts||0)-(b.ts||0));
+  mergeInto(S.purchases,r.purchases,(a,b)=>(b.ts||0)-(a.ts||0));
+  S.shopping=r.shopping||null;
+  const m=r.meta;
+  if(m){
+    if(arr(m.users).length)S.users=arr(m.users);
+    S.sections=arr(m.sections).map(s=>({...s,subs:arr(s.subs)}));
+    S.units=arr(m.units);S.places=arr(m.places);
+    if(m.settings){S.settings.cur=m.settings.cur||S.settings.cur;S.settings.defMin=m.settings.defMin??S.settings.defMin}
+  }
+  if(S.me>=S.users.length)S.me=0;
+  const changed=before!==st(toRemote());
+  if(changed)Store.persist();
+  Sync.setLast(clone(toRemote()));
+  return changed;
+}
 function fresh(){
   return{users:['الزوج','الزوجة'],me:0,sections:JSON.parse(JSON.stringify(SECS)),units:[...UNITS],places:[...PLACES],
    items:SEED.map(r=>mk(r)),orders:[],purchases:[],shopping:null,
@@ -182,7 +284,7 @@ function syncOrder(it){
   const o=openOrder(it.id);
   if(it.status==='out_urgent'||it.status==='out_normal'){
     const u=it.status==='out_urgent';
-    if(o)o.urgent=u;else S.orders.push({id:uid(),itemId:it.id,name:it.name,qty:1,unit:it.unit,urgent:u,note:'',by:me(),auto:true});
+    if(o)o.urgent=u;else S.orders.push({id:uid(),ts:Date.now(),itemId:it.id,name:it.name,qty:1,unit:it.unit,urgent:u,note:'',by:me(),auto:true});
   }else if(it.status==='in'&&o&&o.auto){S.orders=S.orders.filter(x=>x!==o)}
 }
 function setQty(it,q){
@@ -202,13 +304,13 @@ function setStatus(it,st){
 }
 function addOrder(o){
   const ex=openOrder(o.itemId);
-  if(ex)Object.assign(ex,o,{auto:false});else S.orders.push({id:uid(),by:me(),auto:false,...o});
+  if(ex)Object.assign(ex,o,{auto:false});else S.orders.push({id:uid(),ts:Date.now(),by:me(),auto:false,...o});
   const it=item(o.itemId);
   if(it&&it.status==='in'||it&&it.status==='low'){/* الطلب لا يغيّر الحالة */}
 }
 function buy(o,qty,price,place){
   const it=item(o.itemId);
-  S.purchases.unshift({id:uid(),date:today(),name:o.name,sec:it?.sec||'',sub:it?.sub||'',qty,unit:o.unit,price,place,by:me()});
+  S.purchases.unshift({id:uid(),ts:Date.now(),date:today(),name:o.name,sec:it?.sec||'',sub:it?.sub||'',qty,unit:o.unit,price,place,by:me()});
   if(it){setQty(it,it.qty+qty)}
   S.orders=S.orders.filter(x=>x.id!==o.id);
 }
@@ -219,7 +321,7 @@ const NAV=[['home','🏠','الرئيسية'],['inv','📦','المخزون'],['
 function render(){
   const urgent=S.orders.filter(o=>!o.done&&o.urgent).length;
   const main={home,inv,shop,exp,set}[V.tab]();
-  $('#app').innerHTML=`<header><h1>🫙 مؤونة</h1><button class="who" data-act="theme" aria-label="تبديل الوضع النهاري والليلي">${themeNow()==='dark'?'☀️ نهاري':'🌙 ليلي'}</button><select class="who" data-act="who" aria-label="المستخدم الحالي">${S.users.map((u,i)=>`<option value="${i}" ${i===S.me?'selected':''}>${esc(u)}</option>`).join('')}</select></header>
+  $('#app').innerHTML=`<header><h1>🫙 مؤونة</h1><button class="who" id="syb" data-act="syncInfo" aria-label="حالة المزامنة">${Sync.icon()}</button><button class="who" data-act="theme" aria-label="تبديل الوضع النهاري والليلي">${themeNow()==='dark'?'☀️ نهاري':'🌙 ليلي'}</button><select class="who" data-act="who" aria-label="المستخدم الحالي">${S.users.map((u,i)=>`<option value="${i}" ${i===S.me?'selected':''}>${esc(u)}</option>`).join('')}</select></header>
   <main>${main}</main>
   ${V.tab==='inv'?'<button class="fab" data-act="newItem" aria-label="إضافة صنف">+</button>':''}
   <nav><div class="in2">${NAV.map(([k,i,t])=>`<button class="${V.tab===k?'on':''}" data-act="nav" data-v="${k}"><b>${i}</b>${t}${k==='shop'&&urgent?`<i>${urgent}</i>`:''}</button>`).join('')}</div></nav>`;
@@ -285,6 +387,11 @@ function exp(){
   <h2>سجل المشتريات</h2>
   ${ps.length?ps.map(p=>`<div class="card"><div class="row"><b class="sp">${esc(p.name)}</b><b>${fmt(p.price)}</b></div><div class="mut">${p.qty} ${esc(p.unit)} · ${esc(p.place||'—')} · ${p.date} · ${esc(p.by)}</div><button class="btn s o" style="margin-top:6px" data-act="delPur" data-id="${p.id}">حذف</button></div>`).join(''):'<div class="empty">لا مشتريات في هذا الشهر</div>'}`;
 }
+function syncCard(){
+  const c=Sync.cfg;
+  if(c)return `<h2>المزامنة بين الجهازين</h2><div class="card"><b>${Sync.state==='err'?'🟠 لا يوجد اتصال الآن — ستُرسل التعديلات عند عودة الإنترنت':'🟢 المزامنة مفعّلة'}</b><div class="mut" style="margin-top:6px">كود البيت: <span dir="ltr">${esc(c.code)}</span></div><div class="row" style="margin-top:10px"><button class="btn s" data-act="syNow">🔄 مزامنة الآن</button><span class="sp"></span><button class="btn s r" data-act="syOff">فصل</button></div></div>`;
+  return `<h2>المزامنة بين الجهازين</h2><div class="card"><div class="mut">اربط الجوالين بنفس قاعدة البيانات ونفس الكود ليظهر أي تعديل عند الطرف الآخر فوراً.</div><label>رابط قاعدة البيانات (Firebase)</label><input dir="ltr" placeholder="https://xxxx-default-rtdb.firebaseio.com" value="${esc(Sync.draft.url)}" data-act="syurl"><label>كود البيت (نفسه على الجهازين)</label><div class="row"><input dir="ltr" value="${esc(Sync.draft.code)}" data-act="sycode"><button class="btn s o" data-act="syGen">توليد</button></div><button class="btn" style="width:100%;margin-top:12px" data-act="syOn">ربط ومزامنة</button></div>`;
+}
 function installCard(){
   const body=standalone()?'<b>✓ التطبيق مثبّت ويعمل كتطبيق مستقل.</b>'
    :deferredInstall?'<div class="row"><div class="sp"><b>ثبّت مؤونة كتطبيق</b><div class="mut">أيقونة على الشاشة، وفتح سريع بدون شريط المتصفح.</div></div><button class="btn s" data-act="install">تثبيت</button></div>'
@@ -293,7 +400,7 @@ function installCard(){
 }
 function set(){
   const st=S.settings;
-  return `${installCard()}<h2>المظهر</h2><div class="card row"><button class="chip ${themeNow()==='light'?'on':''}" data-act="setTheme" data-v="light">☀️ الوضع النهاري</button><button class="chip ${themeNow()==='dark'?'on':''}" data-act="setTheme" data-v="dark">🌙 الوضع الليلي</button></div>
+  return `${syncCard()}${installCard()}<h2>المظهر</h2><div class="card row"><button class="chip ${themeNow()==='light'?'on':''}" data-act="setTheme" data-v="light">☀️ الوضع النهاري</button><button class="chip ${themeNow()==='dark'?'on':''}" data-act="setTheme" data-v="dark">🌙 الوضع الليلي</button></div>
   <h2>المستخدمان</h2><div class="card"><label>اسم الزوج</label><input value="${esc(S.users[0])}" data-act="uname" data-i="0"><label>اسم الزوجة</label><input value="${esc(S.users[1])}" data-act="uname" data-i="1">
    <div class="mut" style="margin-top:8px">الربط بين الحسابين: كل جهاز يختار هويته من أعلى الشاشة. للمزامنة اللحظية بين جهازين فعّل Remote في الكود (Firebase/Supabase). حالياً يمكن نقل البيانات عبر التصدير/الاستيراد.</div></div>
   <h2>التنبيهات والمخزون</h2><div class="card"><label><input type="checkbox" style="width:auto" ${st.alerts?'checked':''} data-act="alerts"> تفعيل تنبيهات انخفاض/نفاد الأصناف</label>
@@ -376,8 +483,8 @@ function scanForm(){
    <label>الإجمالي (${esc(S.settings.cur)})</label><input name="total" type="number" step="0.001" min="0">
    <label>الأصناف (اختياري، سطر لكل صنف: الاسم | الكمية | السعر)</label><textarea name="lines" rows="4" placeholder="حليب | 2 | 1.500"></textarea>${btns('حفظ في السجل')}`,d=>{
     const place=g(d,'place').trim(),date=g(d,'date')||today(),lines=g(d,'lines').split('\n').map(l=>l.split('|').map(x=>x.trim())).filter(a=>a[0]);
-    if(lines.length){lines.forEach(a=>S.purchases.unshift({id:uid(),date,name:a[0],sec:'',sub:'فواتير',qty:+a[1]||1,unit:'حبة',price:+a[2]||0,place,by:me()}))}
-    else{const t=+g(d,'total');if(!t){toast('أدخل الإجمالي أو الأصناف');return false}S.purchases.unshift({id:uid(),date,name:'فاتورة '+(place||''),sec:'',sub:'فواتير',qty:1,unit:'فاتورة',price:t,place,by:me()})}
+    if(lines.length){lines.forEach(a=>S.purchases.unshift({id:uid(),ts:Date.now(),date,name:a[0],sec:'',sub:'فواتير',qty:+a[1]||1,unit:'حبة',price:+a[2]||0,place,by:me()}))}
+    else{const t=+g(d,'total');if(!t){toast('أدخل الإجمالي أو الأصناف');return false}S.purchases.unshift({id:uid(),ts:Date.now(),date,name:'فاتورة '+(place||''),sec:'',sub:'فواتير',qty:1,unit:'فاتورة',price:t,place,by:me()})}
     save();toast('حُفظت الفاتورة');
   });
   const pv=d.querySelector('img'),msg=d.querySelector('#msg');
@@ -410,6 +517,13 @@ const A={
     sheet('<h3>فحص جاهزية التثبيت</h3><div style="line-height:2">'+L.join('<br>')+'</div><div class="mut" style="margin-top:8px">إذا ظهرت ❌ على ملف، فهو لم يُرفع. ارفع المجلد كاملاً من جديد. وإن كان كله ✅ ويفشل التثبيت، فتأكد أن الموقع عام (افتح الرابط في نافذة التصفح الخفي).</div><div class="row" style="margin-top:12px"><button class="btn sp" data-x>إغلاق</button></div>');
   },
   install:async()=>{if(!deferredInstall)return;deferredInstall.prompt();await deferredInstall.userChoice;deferredInstall=null;render()},
+  syurl:(e,el)=>{Sync.draft.url=el.value},
+  sycode:(e,el)=>{Sync.draft.code=el.value},
+  syGen:()=>{Sync.draft.code=Array.from(crypto.getRandomValues(new Uint8Array(12)),b=>'abcdefghijkmnpqrstuvwxyz23456789'[b%32]).join('');render()},
+  syOn:async()=>{const m=await Sync.connect(Sync.draft.url,Sync.draft.code);if(m==='')toast('تم ربط المزامنة ✓');else if(m!=='cancel')toast(m);render()},
+  syNow:()=>{Sync.pull();toast('جارٍ المزامنة…')},
+  syOff:()=>{if(confirm('فصل المزامنة؟ تبقى بياناتك على هذا الجهاز.')){Sync.disconnect();render()}},
+  syncInfo:()=>{V.tab='set';render();scrollTo(0,0)},
   theme:()=>setTheme(themeNow()==='dark'?'light':'dark'),
   setTheme:e=>setTheme(e.v),
   nav:e=>{V.tab=e.v;render();scrollTo(0,0)},
@@ -456,7 +570,7 @@ function dispatch(ev){
 }
 app.addEventListener('click',e=>{if(!/INPUT|SELECT/.test(e.target.tagName))dispatch(e)});
 app.addEventListener('change',e=>{if(/INPUT|SELECT/.test(e.target.tagName)&&e.target.dataset.act!=='q'&&e.target.dataset.act!=='uname')dispatch(e)});
-app.addEventListener('input',e=>{if(['q','uname'].includes(e.target.dataset.act))dispatch(e)});
+app.addEventListener('input',e=>{if(['q','uname','syurl','sycode'].includes(e.target.dataset.act))dispatch(e)});
 if(!Store.load()){S.items.filter(i=>i.status==='out_normal').forEach(syncOrder);Store.save()}
 /* ============ PWA ============ */
 let deferredInstall=null;
@@ -465,6 +579,7 @@ addEventListener('beforeinstallprompt',e=>{e.preventDefault();deferredInstall=e;
 addEventListener('appinstalled',()=>{deferredInstall=null;toast('تم تثبيت مؤونة');if(V.tab==='set')render()});
 if('serviceWorker' in navigator&&location.protocol.startsWith('http'))addEventListener('load',()=>navigator.serviceWorker.register('./sw.js').catch(()=>{}));
 render();
+Sync.init();
 </script>
 </body>
 </html>
